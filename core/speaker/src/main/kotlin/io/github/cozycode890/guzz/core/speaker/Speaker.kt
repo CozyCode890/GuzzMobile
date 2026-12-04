@@ -67,6 +67,13 @@ data class SpeakerOptions(
 object Speakers {
     const val UNKNOWN_SPEAKER = "?"
 
+    /**
+     * Bản thử Rust (nhánh rust-core): khác null thì [findMainSpeaker], [smooth], [processTurns], [buildNameMap] chạy
+     * bằng bản cài này thay cho code Kotlin bên dưới. `null` (mặc định: test JVM, server) = Kotlin, hành vi không đổi.
+     */
+    @Volatile
+    var native: NativeSpeakers? = null
+
     // ------------------------------------------------------------------ lượt nói
 
     /** Port của speaker.py: `remap_timestamps`. Đổi mốc mỗi lượt qua [fn]; lượt bị cắt mất hết thì bỏ. */
@@ -85,6 +92,7 @@ object Speakers {
      * `find_main_speaker`.
      */
     fun findMainSpeaker(items: List<SpeakerItem>): String? {
+        native?.let { return it.findMainSpeaker(items) }
         val total = LinkedHashMap<String, Double>()
         for (x in items) {
             val s = x.speaker ?: continue
@@ -177,6 +185,7 @@ object Speakers {
         minSec: Double = 15.0,
         preferPrimary: Boolean = true,
     ): Int {
+        native?.let { return it.smooth(items, turns, sandwichMax, sandwichGap, window, minSec, preferPrimary) }
         var n = sandwichRule(items, sandwichMax, sandwichGap)
         if (preferPrimary && minSec > 0) n += densityRule(items, turns, window, minSec)
         return n
@@ -201,6 +210,7 @@ object Speakers {
      * speaker.py: `process_turns`.
      */
     fun processTurns(rawTurns: List<SpeakerTurn>, opts: SpeakerOptions): Pair<List<SpeakerTurn>, Int> {
+        native?.let { return it.processTurns(rawTurns, opts) }
         val items = rawTurns.map { SpeakerTurn(it.start, it.end, it.speaker) }
         var n = 0
         if (opts.smooth) {
@@ -220,6 +230,7 @@ object Speakers {
      * hiện. Port của speaker.py: `build_name_map`.
      */
     fun buildNameMap(items: List<SpeakerItem>, opts: SpeakerOptions, primary: String? = null): LinkedHashMap<String, String> {
+        native?.let { return it.buildNameMap(items, opts, primary) }
         val order = ArrayList<String>()
         for (x in items.sortedBy { it.start }) {
             val s = x.speaker

@@ -12,6 +12,8 @@ import io.github.cozycode890.guzz.core.gemini.ChunkTranscriber
 import io.github.cozycode890.guzz.core.gemini.QuotaTracker
 import io.github.cozycode890.guzz.core.pipeline.DirectoryOutputFolder
 import io.github.cozycode890.guzz.core.rust.RustSpeakerDiarizer
+import io.github.cozycode890.guzz.core.rust.RustSpeakers
+import io.github.cozycode890.guzz.core.speaker.Speakers
 import io.github.cozycode890.guzz.core.pipeline.FilePipeline
 import io.github.cozycode890.guzz.core.pipeline.ItemOverrides
 import io.github.cozycode890.guzz.core.pipeline.ItemStatus
@@ -60,6 +62,12 @@ class QueueController(
 ) {
     /** Gốc thư mục tạm (mục "Mặc định kỹ thuật"): không phải `cacheDir`, hệ thống không tự xoá; `adb pull` xem được. */
     val tempRoot = File(context.getExternalFilesDir(null) ?: context.filesDir, "tmp")
+
+    init {
+        // Bản thử Rust: làm mượt bản đồ người nói và đặt tên "Giảng viên / Người hỏi N" cũng chạy bằng guzz_native, cho
+        // cả app (Speakers là object dùng chung); golden giống hệt bản Kotlin.
+        Speakers.native = RustSpeakers
+    }
 
     // Bản thử Rust: tách giọng bằng pipeline của guzz_native (segmentation-3.0 + CAM++ mới + AHC) ngay trong process app.
     private val pipeline = FilePipeline(
