@@ -96,6 +96,8 @@ class ChunkPreparer(
     private val settings: ChunkSettings,
     private val encoder: ChunkEncoder,
     private val chunkExtension: String = "flac",
+    /** Bản thử Rust: có thì làm sạch, chuẩn hoá, cắt lặng, tìm điểm cắt bằng `guzz_native` ([prepareNative]). */
+    private val nativeDsp: NativeDsp? = null,
 ) {
     /**
      * @param raw PCM thô của cả bài, mono, [sampleRate] Hz.
@@ -122,6 +124,9 @@ class ChunkPreparer(
         folder.mkdirs()
         val listFile = File(folder, CHUNK_LIST_FILE)
         listFile.delete()
+        if (nativeDsp != null) {
+            return prepareNative(nativeDsp, raw, sampleRate, sourceName, folder, listener, digest, clean, log, listFile)
+        }
         return AudioCleaner(clean, sampleRate, folder, listener, log, noiseChunk).use { cleaner ->
             prepareCleaned(cleaner.clean(raw), sampleRate, sourceName, folder, listener, digest, listFile)
         }
@@ -155,6 +160,26 @@ class ChunkPreparer(
             TrimResult(listOf(SampleRange(0, raw.size)), TimeMap.untrimmed(origDuration), trimmed = false)
         }
 
+        return writeChunks(boosted, trim, sampleRate, sourceName, folder, listener, digest, listFile, nativePoints = null)
+    }
+
+    /**
+     * Bước (3)–(4): ghép các khoảng giữ lại của [source] ra `sach.pcm`, tìm điểm cắt, ghi từng đoạn và
+     * `danh_sach_doan.json`. [nativePoints] có thì điểm cắt lấy từ đó (bản Rust), không thì chunker Kotlin trên năng
+     * lượng khối đo lúc ghi.
+     */
+    private fun writeChunks(
+        source: SampleSource,
+        trim: TrimResult,
+        sampleRate: Int,
+        sourceName: String,
+        folder: File,
+        listener: PrepareListener,
+        digest: String,
+        listFile: File,
+        nativePoints: ((Long) -> List<Long>)?,
+    ): ChunkList {
+        val boosted = source
         // (3) Ghép các khoảng giữ lại ra sach.pcm, đồng thời đo năng lượng khối cho chunker trên giá trị float.
         val cleanFile = File(folder, CLEAN_PCM_FILE)
         val energy = BlockEnergyAccumulator(Chunker.blockSize(sampleRate))
@@ -186,7 +211,7 @@ class ChunkPreparer(
 
         // (4) Điểm cắt, rồi ghi từng đoạn.
         val n = trim.keptSamples
-        val points = Chunker.findSplitPoints(
+        val points = nativePoints?.invoke(n) ?: Chunker.findSplitPoints(
             energy.result(), n, sampleRate, settings.chunkMinutes, settings.searchSeconds, settings.minLastChunkSeconds,
         )
         val chunks = ArrayList<ChunkInfo>()
@@ -213,6 +238,104 @@ class ChunkPreparer(
         writeChunkList(listFile, result)
         return result
     }
+
+    /**
+     * Bản thử Rust: chép [raw] vào bộ đệm native rồi chạy đúng chuỗi `clean_audio` của desktop bằng các hàm của
+     * `guzz_native` trên cả bài (lọc dải tần → ghìm → khử ồn → ghìm → cân bằng âm lượng → chuẩn hoá → cắt lặng), tìm
+     * điểm cắt bằng `find_split_points` của Rust. Nhật ký giống [AudioCleaner]. Dừng được giữa các bước.
+     */
+    private fun prepareNative(
+        native: NativeDsp,
+        raw: SampleSource,
+        sampleRate: Int,
+        sourceName: String,
+        folder: File,
+        listener: PrepareListener,
+        digest: String,
+        clean: CleanSettings,
+        log: (String) -> Unit,
+        listFile: File,
+    ): ChunkList = native.open(raw.size).use { buf ->
+        val block = FloatArray(DEFAULT_BLOCK_SAMPLES)
+        var pos = 0L
+        while (pos < raw.size) {
+            listener.checkCancelled()
+            val n = minOf(block.size.toLong(), raw.size - pos).toInt()
+            raw.read(pos, block, 0, n)
+            buf.append(block, n)
+            pos += n
+        }
+        val origDuration = raw.size.toDouble() / sampleRate
+        val s = clean
+        fun step(step: PrepareStep, part: Pair<Int, Int> = 0 to 1, body: () -> Unit) {
+            listener.checkCancelled()
+            listener.onProgress(step, part.first.toDouble() / part.second)
+            body()
+            listener.onProgress(step, (part.first + 1).toDouble() / part.second)
+        }
+        if (s.denoise) {
+            log("[2/6] Đang lọc dải tần giọng nói (bandpass ${s.bandpassLow}-${s.bandpassHigh} Hz)...")
+            step(PrepareStep.BANDPASS) { buf.bandpass(sampleRate, s.bandpassLow, s.bandpassHigh) }
+        } else {
+            log("[2/6] Lọc dải tần: tắt, bỏ qua.")
+        }
+        val clamp = s.transientClampDb > 0
+        var regionsBefore: List<ClampRegion> = emptyList()
+        if (clamp) {
+            log("   Đang ghìm tiếng động đột ngột (to hơn mức thường ${fmt(s.transientClampDb)} dB)...")
+            if (s.denoise) {
+                step(PrepareStep.TRANSIENTS, 0 to 2) { regionsBefore = buf.suppressTransients(sampleRate, s.transientClampDb) }
+            }
+        }
+        if (s.denoise) {
+            log("[3/6] Đang giảm tiếng ồn nền...")
+            step(PrepareStep.DENOISE) { buf.reduceNoise(sampleRate, s.noiseSampleSec, s.propDecrease) }
+        } else {
+            log("[3/6] Giảm tiếng ồn nền: tắt, bỏ qua.")
+        }
+        if (clamp) {
+            var regionsAfter: List<ClampRegion> = emptyList()
+            val part = (if (s.denoise) 1 else 0) to (if (s.denoise) 2 else 1)
+            step(PrepareStep.TRANSIENTS, part) { regionsAfter = buf.suppressTransients(sampleRate, s.transientClampDb) }
+            val regions = TransientSuppressor.mergeRegions(regionsBefore, regionsAfter)
+            if (regions.isNotEmpty()) {
+                val loudest = regions.sortedByDescending { it.depthDb }.take(5)
+                log(
+                    "   Đã ghìm ${regions.size} tiếng động, tổng ${"%.1f".format(regions.sumOf { it.end - it.start })} s, " +
+                        "sâu nhất ${"%.0f".format(loudest[0].depthDb)} dB " +
+                        "(to nhất lúc ${loudest.joinToString(", ") { TransientSuppressor.formatTimestamp(it.peakAt) }}).",
+                )
+            } else {
+                log("   Không có tiếng động nào vượt mức đó.")
+            }
+        }
+        if (s.levelWindowSec > 0) {
+            log("[4/6] Đang cân bằng âm lượng lúc giảng viên đi xa/gần (cửa sổ ${fmt(s.levelWindowSec)} s)...")
+            step(PrepareStep.LEVEL) { buf.levelLoudness(sampleRate, s.levelWindowSec) }
+        } else {
+            log("[4/6] Cân bằng âm lượng theo thời gian: tắt, bỏ qua.")
+        }
+        step(PrepareStep.NORMALIZE) { buf.boostAndNormalize(settings.targetDbfs) }
+        val timeMap = if (settings.trimSilence) {
+            var kept: List<SampleRange> = emptyList()
+            step(PrepareStep.TRIM) {
+                kept = buf.trimSilence(
+                    sampleRate, settings.silenceThreshOffset.toDouble(), settings.minSilenceLen, settings.keepSilence,
+                )
+            }
+            TimeMap(kept.map { it.start.toDouble() / sampleRate to it.end.toDouble() / sampleRate }, origDuration)
+        } else {
+            TimeMap.untrimmed(origDuration)
+        }
+        // Bộ đệm đã là âm thanh sau cắt lặng: đọc liền một khoảng, bản đồ thời gian lấy từ các khoảng Rust giữ lại.
+        val trim = TrimResult(listOf(SampleRange(0, buf.size)), timeMap, trimmed = settings.trimSilence)
+        writeChunks(buf, trim, sampleRate, sourceName, folder, listener, digest, listFile) { _ ->
+            buf.findSplitPoints(sampleRate, settings.chunkMinutes, settings.searchSeconds, settings.minLastChunkSeconds)
+        }
+    }
+
+    /** Số kiểu `%g` của Python: 15.0 → "15", 1.5 → "1.5". */
+    private fun fmt(v: Double): String = if (v == Math.floor(v) && !v.isInfinite()) v.toLong().toString() else v.toString()
 
     /** Bọc nguồn để báo tiến độ và kiểm dừng sau mỗi khối đọc; [passes] = số lượt đọc hết nguồn trong bước này. */
     private class Watched(

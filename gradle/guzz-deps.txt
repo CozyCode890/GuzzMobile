@@ -17,3 +17,6 @@ test-wav   bedf036caed208386c67b4ef4b11f83d74dd0d420b102163a1c33cd09cde7010 test
 jvm        8320e2457b6e38dd624fb619d3552e11ef78ffeb394622056126b16f2fd99d12 download/sherpa-onnx-jvm-2.0.1.jar https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-jvm-2.0.1.jar
 jni-linux  744330a68a7024d9412f029c23b06f847b8444787c94e5118e0fdaf1b4b2cb3f download/sherpa-onnx-native-lib-linux-x64-2.0.1.jar https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-native-lib-linux-x64-2.0.1.jar
 jni-win    536f1c09025996a780b22f972b2e56e0e8b2064e1ceb534456ea7eba0a6ae4cd download/sherpa-onnx-native-lib-win-x64-2.0.1.jar https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/sherpa-onnx-native-lib-win-x64-2.0.1.jar
+# Bản thử Rust (nhánh rust-core): CAM++ zh_en advanced bản mới như desktop (install.ps1), lấy từ HuggingFace ghim theo
+# commit vì bản phát hành của sherpa-onnx từng bị thay tệp cùng tên.
+emb-hf     53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b models/campplus_zh_en_advanced.hf.onnx https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/a8055d6daef723a6a4ecf4de233708575bf4994f/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx

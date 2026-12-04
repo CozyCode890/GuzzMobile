@@ -11,7 +11,7 @@ import io.github.cozycode890.guzz.core.common.settings.Settings
 import io.github.cozycode890.guzz.core.gemini.ChunkTranscriber
 import io.github.cozycode890.guzz.core.gemini.QuotaTracker
 import io.github.cozycode890.guzz.core.pipeline.DirectoryOutputFolder
-import io.github.cozycode890.guzz.core.diarization.AndroidSpeakerDiarizer
+import io.github.cozycode890.guzz.core.rust.RustSpeakerDiarizer
 import io.github.cozycode890.guzz.core.pipeline.FilePipeline
 import io.github.cozycode890.guzz.core.pipeline.ItemOverrides
 import io.github.cozycode890.guzz.core.pipeline.ItemStatus
@@ -61,9 +61,9 @@ class QueueController(
     /** Gốc thư mục tạm (mục "Mặc định kỹ thuật"): không phải `cacheDir`, hệ thống không tự xoá; `adb pull` xem được. */
     val tempRoot = File(context.getExternalFilesDir(null) ?: context.filesDir, "tmp")
 
-    // Tách giọng trên máy (Stage 5): sherpa-onnx trong process :diarize, Dừng thì giết process đó.
+    // Bản thử Rust: tách giọng bằng pipeline của guzz_native (segmentation-3.0 + CAM++ mới + AHC) ngay trong process app.
     private val pipeline = FilePipeline(
-        tempRoot, logger, diarizer = AndroidSpeakerDiarizer(context, log = { logger.info(it) }),
+        tempRoot, logger, diarizer = RustSpeakerDiarizer(context, log = { logger.info(it) }),
         prompts = promptSource(context),
         remote = remote,
     )

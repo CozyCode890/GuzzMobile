@@ -1,5 +1,7 @@
 package io.github.cozycode890.guzz.feature.queue
 
+import io.github.cozycode890.guzz.core.rust.RustDsp
+
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
@@ -97,7 +99,7 @@ class AndroidChunkSource(private val context: Context, private val source: Strin
             override fun log(message: String) = listener.log(message)
         }
         return try {
-            AudioPreparation(context).run(
+            AudioPreparation(context, RustDsp).run(
                 mediaInputOf(source), audioTrack, chunk, folder, l, digest, clean, saveClean, saveExtracted,
             ).chunks
         } catch (e: NoAudioException) {

@@ -11,6 +11,7 @@
 use crate::diarization::clustering::{ClusterConfig, EMB_DIM, LinkageMethod, cluster_chunk_embeddings};
 use crate::diarization::fbank::{NUM_BINS, SAMPLE_RATE, compute_fbank_cmvn};
 use ort::environment::Environment;
+#[cfg(windows)]
 use ort::ep::{self, ExecutionProvider};
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
@@ -90,10 +91,21 @@ impl Default for DiarizeParams {
     }
 }
 
+#[derive(Debug)]
 pub enum PipelineError {
     Stopped,
     Env(String),
     Runtime(String),
+}
+
+impl std::fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PipelineError::Stopped => write!(f, "STOPPED"),
+            PipelineError::Env(m) => write!(f, "ENV_ERROR|{m}"),
+            PipelineError::Runtime(m) => write!(f, "{m}"),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -227,9 +239,18 @@ pub fn detect_gpu_name() -> Option<String> {
 
 static ORT_ENV: OnceLock<Result<(Environment, PathBuf), String>> = OnceLock::new();
 
+#[cfg(windows)]
+const ORT_LIB: &str = "onnxruntime.dll";
+#[cfg(not(windows))]
+const ORT_LIB: &str = "libonnxruntime.so";
+
 pub(crate) fn get_ort_env(runtime_dir: &Path) -> Result<&'static Environment, PipelineError> {
-    let dll_path = runtime_dir.join("onnxruntime.dll");
-    if !dll_path.is_file() {
+    let mut dll_path = runtime_dir.join(ORT_LIB);
+    // Android: libonnxruntime.so của AAR sherpa-onnx nằm trong APK; thư mục lib của app có thì dùng, không thì để trình
+    // nạp tìm theo tên.
+    if cfg!(target_os = "android") && !dll_path.is_file() {
+        dll_path = PathBuf::from(ORT_LIB);
+    } else if !dll_path.is_file() {
         return Err(PipelineError::Env(format!(
             "Không tìm thấy thư viện ONNX Runtime tại: {}. Hãy chạy install.ps1 -Diarization.",
             dll_path.display()
@@ -289,10 +310,16 @@ fn build_single_session(
         .unwrap_or_else(|e| e.recover());
 
     match backend {
+        #[cfg(not(windows))]
+        ActiveBackend::Cuda | ActiveBackend::DirectML => {
+            return Err(format!("{} chỉ có trên Windows", backend.as_str()));
+        }
+        #[cfg(windows)]
         ActiveBackend::Cuda => {
             let ep = ep::CUDA::default().with_device_id(0);
             ep.register(&mut builder).map_err(|e| format!("CUDA không khả dụng: {e}"))?;
         }
+        #[cfg(windows)]
         ActiveBackend::DirectML => {
             builder = builder.with_memory_pattern(false).unwrap_or_else(|e| e.recover());
             builder = builder.with_parallel_execution(false).unwrap_or_else(|e| e.recover());
@@ -346,6 +373,12 @@ fn build_sessions(
                 (ActiveBackend::Cpu, true),
             ]
         }
+    };
+    // Android / Linux: chỉ CPU (không có CUDA / DirectML).
+    #[cfg(not(windows))]
+    let candidates: Vec<(ActiveBackend, bool)> = {
+        let _ = candidates;
+        vec![(ActiveBackend::Cpu, true)]
     };
 
     let build_cpu_pool = |model: &Path| -> Result<Vec<Session>, String> {

@@ -39,7 +39,11 @@ data class PreparationResult(
  * trống (D44), giải mã ra `goc.pcm`, rồi [ChunkPreparer] (làm sạch theo [CleanSettings], Stage 7). Phần "nguồn âm
  * thanh" + `prepare_chunks` của transcribe.py; dùng lại đoạn đã cắt (cache theo mã băm) là việc của `:core:pipeline`.
  */
-class AudioPreparation(private val context: Context) {
+class AudioPreparation(
+    private val context: Context,
+    /** Bản thử Rust (nhánh `rust-core`): DSP của `guzz_native`; `null` thì bản Kotlin. */
+    private val nativeDsp: io.github.cozycode890.guzz.core.audio.NativeDsp? = null,
+) {
 
     fun run(
         input: MediaInput,
@@ -66,7 +70,7 @@ class AudioPreparation(private val context: Context) {
         }
         val t1 = SystemClock.elapsedRealtime()
         val chunks = Pcm16File(raw).use { pcm ->
-            ChunkPreparer(settings, FlacEncoder()).prepare(
+            ChunkPreparer(settings, FlacEncoder(), nativeDsp = nativeDsp).prepare(
                 pcm, SAMPLE_RATE, input.name, folder, listener, digest, clean = clean, log = listener::log,
             )
         }

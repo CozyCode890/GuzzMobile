@@ -8,8 +8,6 @@
 //!
 //! Returns `None` when a format/codec/track is unsupported so Python seamlessly falls back to ffmpeg.
 
-use numpy::IntoPyArray;
-use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::fs::File;
@@ -895,7 +893,7 @@ fn decode_mp4_aac_parallel(
 }
 
 /// Decode and resample a file in pure Rust. Returns `None` if unsupported (caller falls back to ffmpeg).
-pub(crate) fn decode_file_rust(path: &str, target_sr: u32, track_idx: Option<usize>) -> Option<Vec<f32>> {
+pub fn decode_file_rust(path: &str, target_sr: u32, track_idx: Option<usize>) -> Option<Vec<f32>> {
     let dbg = std::env::var_os("GUZZ_DECODE_TIMING").is_some();
     let t0 = Instant::now();
     let file = File::open(path).ok()?;
@@ -1176,25 +1174,4 @@ fn decode_and_resample_two_pass(
         result.extend_from_slice(&part);
     }
     Some(result)
-}
-
-#[pyfunction]
-#[pyo3(signature = (path, sr = 16000, track = None))]
-pub(crate) fn read_audio<'py>(
-    py: Python<'py>,
-    path: &str,
-    sr: i64,
-    track: Option<i64>,
-) -> PyResult<Option<Py<numpy::PyArray1<f32>>>> {
-    if sr <= 0 {
-        return Ok(None);
-    }
-    let track_idx = match track {
-        None => None,
-        Some(t) if t >= 0 => Some(t as usize),
-        Some(_) => return Ok(None),
-    };
-    let path_owned = path.to_string();
-    let samples = py.detach(|| decode_file_rust(&path_owned, sr as u32, track_idx));
-    Ok(samples.map(|v| numpy::ndarray::Array1::from(v).into_pyarray(py).unbind()))
 }
