@@ -4,6 +4,10 @@
 //! - Silence-aware chunk splitting (`find_split_points`)
 //! - Hardware-accelerated ONNX speaker diarization (`diarize_samples`, `diarize_file`, `check_diarization_env`)
 
+pub mod audio_io;
 pub mod diarization;
 pub mod dsp;
+pub mod audio_io;
 pub mod jni_api;
+pub mod jni_speaker;
+pub mod speaker;
