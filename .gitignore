@@ -34,3 +34,7 @@ dist/
 
 # Ghi chú riêng của máy (IP điện thoại…), Claude Code tự đọc; không commit (Stage 9 G1)
 CLAUDE.local.md
+
+# Crate Rust của bản thử JNI
+native/guzz-native/target/
+.agy/
