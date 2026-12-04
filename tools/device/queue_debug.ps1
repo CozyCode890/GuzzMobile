@@ -46,7 +46,8 @@ param(
 $ErrorActionPreference = 'Stop'
 # adb in UTF-8: đọc đúng chữ có dấu trong trạng thái và log.
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-$pkg = 'io.github.cozycode890.guzz.debug'
+# GUZZ_PKG: gói khác (vd bản thử Rust io.github.cozycode890.guzz.rust); lớp receiver giữ nguyên tên.
+$pkg = if ($env:GUZZ_PKG) { $env:GUZZ_PKG } else { 'io.github.cozycode890.guzz.debug' }
 $files = "/sdcard/Android/data/$pkg/files"
 $receiver = "$pkg/io.github.cozycode890.guzz.debug.QueueDebugReceiver"
 

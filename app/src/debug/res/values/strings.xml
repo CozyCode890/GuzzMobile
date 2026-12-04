@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Debug và release cài song song (D10): tên khác để phân biệt trên màn hình chính. -->
-    <string name="app_name" translatable="false">Guzz (debug)</string>
+    <string name="app_name" translatable="false">Guzz (Rust)</string>
 
     <!-- Màn hình thử lõi âm thanh (Stage 2, D49), chỉ có ở bản debug. -->
     <string name="debug_audio_title">Thử lõi âm thanh</string>
