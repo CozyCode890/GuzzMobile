@@ -11,12 +11,19 @@ use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::ptr;
 
 use jni::JNIEnv;
-use jni::objects::{JClass, JFloatArray, JObject, JString, JValue};
+use jni::objects::{JClass, JFloatArray, JLongArray, JObject, JString, JValue};
 use jni::sys::{jdouble, jdoubleArray, jint, jlong, jlongArray, jsize, jstring};
 
+use crate::audio_io::decode::{
+    DecodeHooks, DecodeOutcome, DecodeStopped, decode_file, decode_path, file_from_borrowed_fd,
+};
+use crate::audio_io::flac::write_flac;
+use crate::audio_io::pcm16::write_pcm16;
+use crate::audio_io::time_map::TimeMap;
 use crate::diarization::pipeline::{DiarizeParams, PipelineError};
 use crate::diarization::{build_params, check_diarization_env_core, diarize_samples_core};
 use crate::dsp::bandpass_filter::bandpass_filter_core;
@@ -366,6 +373,177 @@ pub extern "system" fn Java_io_github_cozycode890_guzz_core_rust_GuzzNative_find
         let arr = env.new_long_array(check_len(points.len())?)?;
         env.set_long_array_region(&arr, 0, &points)?;
         Ok(arr.into_raw())
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Vào / ra âm thanh: giải mã, ghi PCM 16-bit / FLAC, bảng đổi thời gian
+
+/// Móc dừng / tiến độ của bộ giải mã gọi `DecodeCallback` của Kotlin. Bộ giải mã chỉ gọi móc trên luồng JNI đã gọi vào
+/// (luồng rayon không gắn JVM), nên dùng bản sao env của chính luồng này.
+struct JniDecodeHooks<'a, 'local> {
+    env: RefCell<JNIEnv<'local>>,
+    callback: &'a JObject<'local>,
+    /// Callback đã ném exception: mọi lời gọi JNI sau đó đều sai đặc tả, nên coi như Dừng và không gọi thêm.
+    failed: Cell<bool>,
+}
+
+impl DecodeHooks for JniDecodeHooks<'_, '_> {
+    fn should_stop(&self) -> bool {
+        if self.failed.get() {
+            return true;
+        }
+        let mut e = self.env.borrow_mut();
+        match e.call_method(self.callback, "shouldStop", "()Z", &[]).and_then(|v| v.z()) {
+            Ok(stop) => stop,
+            Err(_) => {
+                self.failed.set(true);
+                true
+            }
+        }
+    }
+
+    fn on_progress(&self, fraction: f64) {
+        if self.failed.get() {
+            return;
+        }
+        let mut e = self.env.borrow_mut();
+        if e.call_method(self.callback, "onProgress", "(D)V", &[JValue::Double(fraction)]).is_err() {
+            self.failed.set(true);
+        }
+    }
+}
+
+/// Phần chung của decodePath / decodeFd: trả handle bộ đệm mới, 0 = không hỗ trợ (Kotlin dùng MediaCodec).
+fn decode_with_callback<'local>(
+    env: &mut JNIEnv<'local>,
+    callback: &JObject<'local>,
+    track: jint,
+    sample_rate: jint,
+    decode: impl FnOnce(u32, usize, &dyn DecodeHooks) -> DecodeOutcome,
+) -> JniResult<jlong> {
+    if callback.is_null() {
+        return Err(JniError::msg("guzz_native: callback null"));
+    }
+    let sr = sr_of(sample_rate)? as u32;
+    if track < 0 {
+        return Err(JniError::msg(format!("guzz_native: luồng âm thanh âm ({track})")));
+    }
+    // SAFETY: bản sao chỉ dùng trong hàm này, trên cùng luồng, không sống quá frame JNI hiện tại.
+    let hooks = JniDecodeHooks {
+        env: RefCell::new(unsafe { env.unsafe_clone() }),
+        callback,
+        failed: Cell::new(false),
+    };
+    let outcome = decode(sr, track as usize, &hooks);
+    if hooks.failed.get() {
+        // Exception của callback đang chờ: run() để nguyên cho Kotlin thấy.
+        return Err(JniError::Pending);
+    }
+    match outcome {
+        Err(DecodeStopped) => Err(JniError::Stopped),
+        // Rỗng cũng coi như không hỗ trợ: để MediaCodec quyết định (nó báo "không có dữ liệu âm thanh").
+        Ok(None) => Ok(0),
+        Ok(Some(v)) if v.is_empty() => Ok(0),
+        Ok(Some(v)) => Ok(Box::into_raw(Box::new(v)) as jlong),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cozycode890_guzz_core_rust_GuzzNative_decodePath<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+    track: jint,
+    sample_rate: jint,
+    callback: JObject<'local>,
+) -> jlong {
+    run(&mut env, 0, |env| {
+        let p: String = env.get_string(&path)?.into();
+        decode_with_callback(env, &callback, track, sample_rate, |sr, t, h| decode_path(&p, sr, t, Some(h)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cozycode890_guzz_core_rust_GuzzNative_decodeFd<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    ext_hint: JString<'local>,
+    track: jint,
+    sample_rate: jint,
+    callback: JObject<'local>,
+) -> jlong {
+    run(&mut env, 0, |env| {
+        let hint: Option<String> = if ext_hint.is_null() {
+            None
+        } else {
+            Some(env.get_string(&ext_hint)?.into())
+        };
+        let file = file_from_borrowed_fd(fd).map_err(|e| JniError::msg(format!("guzz_native: dup fd {fd}: {e}")))?;
+        decode_with_callback(env, &callback, track, sample_rate, |sr, t, h| {
+            decode_file(file, hint.as_deref(), sr, t, Some(h))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cozycode890_guzz_core_rust_GuzzNative_writePcm16<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    path: JString<'local>,
+) {
+    run(&mut env, (), |env| {
+        let v = buffer(handle)?;
+        let p: String = env.get_string(&path)?.into();
+        write_pcm16(&v[..], Path::new(&p)).map_err(|e| JniError::msg(format!("Ghi {p} lỗi: {e}")))?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cozycode890_guzz_core_rust_GuzzNative_writeFlac<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    start: jlong,
+    end: jlong,
+    sample_rate: jint,
+    path: JString<'local>,
+) {
+    run(&mut env, (), |env| {
+        let v = buffer(handle)?;
+        let p: String = env.get_string(&path)?.into();
+        if start < 0 || end < start || end > v.len() as i64 {
+            return Err(JniError::msg(format!(
+                "guzz_native: khoảng FLAC [{start}, {end}) ngoài [0, {})",
+                v.len()
+            )));
+        }
+        let sr = sr_of(sample_rate)? as u32;
+        write_flac(&v[start as usize..end as usize], sr, Path::new(&p))?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cozycode890_guzz_core_rust_GuzzNative_timeMapJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    kept: JLongArray<'local>,
+    sample_rate: jint,
+    orig_duration: jdouble,
+) -> jstring {
+    run(&mut env, ptr::null_mut(), |env| {
+        let n = env.get_array_length(&kept)?;
+        if n % 2 != 0 {
+            return Err(JniError::msg(format!("guzz_native: mảng khoảng giữ lại lẻ ({n} số)")));
+        }
+        let mut flat: Vec<jlong> = vec![0; n as usize];
+        env.get_long_array_region(&kept, 0, &mut flat)?;
+        let tm = TimeMap::from_kept_samples(&flat, sr_of(sample_rate)? as u32, orig_duration);
+        Ok(env.new_string(tm.to_kotlin_json())?.into_raw())
     })
 }
 

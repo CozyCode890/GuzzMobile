@@ -125,7 +125,7 @@ class ChunkPreparer(
         val listFile = File(folder, CHUNK_LIST_FILE)
         listFile.delete()
         if (nativeDsp != null) {
-            return prepareNative(nativeDsp, raw, sampleRate, sourceName, folder, listener, digest, clean, log, listFile)
+            return prepareNative(nativeDsp, raw, sampleRate, sourceName, folder, listener, digest, clean, log)
         }
         return AudioCleaner(clean, sampleRate, folder, listener, log, noiseChunk).use { cleaner ->
             prepareCleaned(cleaner.clean(raw), sampleRate, sourceName, folder, listener, digest, listFile)
@@ -240,9 +240,8 @@ class ChunkPreparer(
     }
 
     /**
-     * Bản thử Rust: chép [raw] vào bộ đệm native rồi chạy đúng chuỗi `clean_audio` của desktop bằng các hàm của
-     * `guzz_native` trên cả bài (lọc dải tần → ghìm → khử ồn → ghìm → cân bằng âm lượng → chuẩn hoá → cắt lặng), tìm
-     * điểm cắt bằng `find_split_points` của Rust. Nhật ký giống [AudioCleaner]. Dừng được giữa các bước.
+     * Bản thử Rust, đường dự phòng (nguồn là `goc.pcm` do MediaCodec giải mã): chép [raw] vào bộ đệm native rồi chạy
+     * [prepareDecoded].
      */
     private fun prepareNative(
         native: NativeDsp,
@@ -254,7 +253,6 @@ class ChunkPreparer(
         digest: String,
         clean: CleanSettings,
         log: (String) -> Unit,
-        listFile: File,
     ): ChunkList = native.open(raw.size).use { buf ->
         val block = FloatArray(DEFAULT_BLOCK_SAMPLES)
         var pos = 0L
@@ -265,7 +263,36 @@ class ChunkPreparer(
             buf.append(block, n)
             pos += n
         }
-        val origDuration = raw.size.toDouble() / sampleRate
+        prepareDecoded(buf, sampleRate, sourceName, folder, listener, digest, clean, log, cleanFlac = null)
+    }
+
+    /**
+     * Bản thử Rust: trên bộ đệm native [buf] đã có cả bài (giải mã bằng Rust, hoặc chép từ `goc.pcm`), chạy đúng chuỗi
+     * `clean_audio` của desktop bằng các hàm của `guzz_native` (lọc dải tần → ghìm → khử ồn → ghìm → cân bằng âm lượng →
+     * chuẩn hoá → cắt lặng), rồi ghi bằng Rust: `sach.pcm`, điểm cắt (`find_split_points`), từng đoạn FLAC, bảng đổi thời
+     * gian, và [cleanFlac] (khác null: cả âm thanh sau cắt lặng, như `need_clean` của desktop). Nhật ký giống
+     * [AudioCleaner]. Dừng được giữa các bước. KHÔNG đóng [buf] (nơi gọi sở hữu); [buf] bị sửa tại chỗ.
+     *
+     * Chỉ dùng khi có `nativeDsp` (máy Android); đường Kotlin thuần ([prepare] không có `nativeDsp`) không đổi.
+     */
+    fun prepareDecoded(
+        buf: NativeDsp.Buffer,
+        sampleRate: Int,
+        sourceName: String,
+        folder: File,
+        listener: PrepareListener = PrepareListener.NONE,
+        digest: String = "",
+        clean: CleanSettings = CleanSettings.OFF,
+        log: (String) -> Unit = {},
+        cleanFlac: File? = null,
+    ): ChunkList {
+        val native = checkNotNull(nativeDsp) { "prepareDecoded cần nativeDsp" }
+        if (buf.size == 0L) throw NoSpeechException()
+        folder.mkdirs()
+        val listFile = File(folder, CHUNK_LIST_FILE)
+        listFile.delete()
+        val origSamples = buf.size
+        val origDuration = origSamples.toDouble() / sampleRate
         val s = clean
         fun step(step: PrepareStep, part: Pair<Int, Int> = 0 to 1, body: () -> Unit) {
             listener.checkCancelled()
@@ -316,22 +343,72 @@ class ChunkPreparer(
             log("[4/6] Cân bằng âm lượng theo thời gian: tắt, bỏ qua.")
         }
         step(PrepareStep.NORMALIZE) { buf.boostAndNormalize(settings.targetDbfs) }
-        val timeMap = if (settings.trimSilence) {
-            var kept: List<SampleRange> = emptyList()
+        val kept = if (settings.trimSilence) {
+            var trimmed: List<SampleRange> = emptyList()
             step(PrepareStep.TRIM) {
-                kept = buf.trimSilence(
+                trimmed = buf.trimSilence(
                     sampleRate, settings.silenceThreshOffset.toDouble(), settings.minSilenceLen, settings.keepSilence,
                 )
             }
-            TimeMap(kept.map { it.start.toDouble() / sampleRate to it.end.toDouble() / sampleRate }, origDuration)
+            trimmed
         } else {
-            TimeMap.untrimmed(origDuration)
+            // Không cắt: một đoạn [0, thời lượng gốc], đúng như TimeMap.untrimmed(origDuration).
+            listOf(SampleRange(0, origSamples))
         }
-        // Bộ đệm đã là âm thanh sau cắt lặng: đọc liền một khoảng, bản đồ thời gian lấy từ các khoảng Rust giữ lại.
-        val trim = TrimResult(listOf(SampleRange(0, buf.size)), timeMap, trimmed = settings.trimSilence)
-        writeChunks(buf, trim, sampleRate, sourceName, folder, listener, digest, listFile) { _ ->
-            buf.findSplitPoints(sampleRate, settings.chunkMinutes, settings.searchSeconds, settings.minLastChunkSeconds)
+        val timeMap = native.timeMap(kept, sampleRate, origDuration)
+        return writeChunksNative(buf, timeMap, sampleRate, sourceName, folder, listener, digest, listFile, cleanFlac)
+    }
+
+    /**
+     * Bản native của [writeChunks]: bộ đệm đã là âm thanh sau cắt lặng. `sach.pcm` (tách giọng / cache còn đọc), điểm cắt
+     * và từng đoạn FLAC đều làm bằng Rust trên bộ đệm, không đọc lại `sach.pcm`.
+     */
+    private fun writeChunksNative(
+        buf: NativeDsp.Buffer,
+        timeMap: TimeMap,
+        sampleRate: Int,
+        sourceName: String,
+        folder: File,
+        listener: PrepareListener,
+        digest: String,
+        listFile: File,
+        cleanFlac: File?,
+    ): ChunkList {
+        // (3) sach.pcm: một lời gọi cho cả bài, tiến độ chỉ đầu / cuối.
+        listener.checkCancelled()
+        listener.onProgress(PrepareStep.WRITE_CLEAN, 0.0)
+        buf.writePcm16(File(folder, CLEAN_PCM_FILE))
+        listener.onProgress(PrepareStep.WRITE_CLEAN, 1.0)
+
+        // (4) Điểm cắt, rồi ghi từng đoạn. Đoạn do Rust mã hoá nên luôn là FLAC.
+        val points = buf.findSplitPoints(sampleRate, settings.chunkMinutes, settings.searchSeconds, settings.minLastChunkSeconds)
+        val chunks = ArrayList<ChunkInfo>()
+        for (i in 0 until points.size - 1) {
+            listener.checkCancelled()
+            val a = points[i]
+            val b = points[i + 1]
+            val name = "doan_%03d.%s".format(i + 1, NATIVE_CHUNK_EXTENSION)
+            buf.writeFlac(SampleRange(a, b), sampleRate, File(folder, name))
+            chunks += ChunkInfo(name, pyRound(a.toDouble() / sampleRate, 3), pyRound(b.toDouble() / sampleRate, 3))
+            listener.onProgress(PrepareStep.WRITE_CHUNKS, (i + 1).toDouble() / (points.size - 1))
         }
+
+        if (cleanFlac != null) {
+            // Trước danh_sach_doan.json để tệp danh sách vẫn là thứ ghi sau cùng.
+            listener.checkCancelled()
+            buf.writeFlac(SampleRange(0, buf.size), sampleRate, cleanFlac)
+        }
+
+        val result = ChunkList(
+            digest = digest,
+            source = sourceName,
+            sampleRate = sampleRate,
+            originalDuration = pyRound(timeMap.origDuration, 3),
+            timeMap = timeMap.toJson(),
+            chunks = chunks,
+        )
+        writeChunkList(listFile, result)
+        return result
     }
 
     /** Số kiểu `%g` của Python: 15.0 → "15", 1.5 → "1.5". */
@@ -358,6 +435,9 @@ class ChunkPreparer(
     companion object {
         const val CHUNK_LIST_FILE = "danh_sach_doan.json"
         const val CLEAN_PCM_FILE = "sach.pcm"
+
+        /** Đuôi đoạn của đường native: Rust luôn mã hoá FLAC. */
+        private const val NATIVE_CHUNK_EXTENSION = "flac"
 
         private val json = Json { prettyPrint = true; encodeDefaults = true }
         private val lenientJson = Json { ignoreUnknownKeys = true }

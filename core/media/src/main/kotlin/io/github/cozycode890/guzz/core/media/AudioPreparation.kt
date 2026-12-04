@@ -6,6 +6,7 @@ import io.github.cozycode890.guzz.core.audio.ChunkList
 import io.github.cozycode890.guzz.core.audio.ChunkPreparer
 import io.github.cozycode890.guzz.core.audio.ChunkSettings
 import io.github.cozycode890.guzz.core.audio.CleanSettings
+import io.github.cozycode890.guzz.core.audio.NativeDsp
 import io.github.cozycode890.guzz.core.audio.SampleRange
 import io.github.cozycode890.guzz.core.audio.PrepareListener
 import io.github.cozycode890.guzz.core.audio.PrepareStep
@@ -13,6 +14,7 @@ import io.github.cozycode890.guzz.core.audio.pcm.Pcm16File
 import io.github.cozycode890.guzz.core.common.settings.SettingKeys
 import io.github.cozycode890.guzz.core.common.settings.Settings
 import java.io.File
+import java.util.concurrent.CancellationException
 
 /** Nghe cả bước giải mã lẫn các bước của [ChunkPreparer]; [checkCancelled] chung cho cả hai. */
 interface PreparationListener : DecodeListener, PrepareListener {
@@ -41,8 +43,11 @@ data class PreparationResult(
  */
 class AudioPreparation(
     private val context: Context,
-    /** Bản thử Rust (nhánh `rust-core`): DSP của `guzz_native`; `null` thì bản Kotlin. */
-    private val nativeDsp: io.github.cozycode890.guzz.core.audio.NativeDsp? = null,
+    /**
+     * Bản thử Rust (nhánh `rust-core`): giải mã, DSP, ghi PCM / FLAC của `guzz_native`; `null` thì bản Kotlin +
+     * MediaCodec như cũ.
+     */
+    private val nativeDsp: NativeDsp? = null,
 ) {
 
     fun run(
@@ -60,13 +65,40 @@ class AudioPreparation(
         File(folder, ChunkPreparer.CHUNK_LIST_FILE).delete()
         val raw = File(folder, RAW_PCM_FILE)
         val t0 = SystemClock.elapsedRealtime()
-        val (tracks, track, decoded) = input.open(context).use { media ->
+        val (tracks, track, decoded, rustBuf) = input.open(context).use { media ->
             val tracks = AudioTracks.list(media.extractor)
             val track = AudioTracks.select(tracks, audioTrack)
                 ?: throw NoAudioException("${input.name} không có luồng âm thanh nào.")
             listener.onTracks(tracks, track)
             StorageCheck.ensureSpace(folder, track.durationUs)
-            Triple(tracks, track, AudioDecoder(SAMPLE_RATE).decode(media.extractor, track, raw, listener))
+            // Bản thử Rust: giải mã bằng bộ giải mã của bản PC trước; không hỗ trợ thì MediaCodec như cũ.
+            val buf = nativeDsp?.let { decodeWithRust(it, input, track, listener) }
+            if (buf != null) {
+                val result = DecodeResult(buf.size, SAMPLE_RATE, track.sampleRate, track.channelCount, RUST_CODEC_NAME, track.mime)
+                Decoded(tracks, track, result, buf)
+            } else {
+                Decoded(tracks, track, AudioDecoder(SAMPLE_RATE).decode(media.extractor, track, raw, listener), null)
+            }
+        }
+        if (rustBuf != null) {
+            rustBuf.use { buf ->
+                // goc.pcm vẫn cần: tách giọng chạy trên âm thanh gốc và cache đọc tệp này.
+                listener.checkCancelled()
+                buf.writePcm16(raw)
+                val t1 = SystemClock.elapsedRealtime()
+                // am_thanh.flac TRƯỚC khi làm sạch: các bước làm sạch sửa bộ đệm tại chỗ.
+                val extracted = File(folder, EXTRACTED_AUDIO_FILE)
+                extracted.delete()
+                if (saveExtracted) buf.writeFlac(SampleRange(0, buf.size), SAMPLE_RATE, extracted)
+                val cleanFlac = File(folder, CLEAN_AUDIO_FILE)
+                cleanFlac.delete()
+                val chunks = ChunkPreparer(settings, FlacEncoder(), nativeDsp = nativeDsp).prepareDecoded(
+                    buf, SAMPLE_RATE, input.name, folder, listener, digest, clean, listener::log,
+                    cleanFlac = if (saveClean) cleanFlac else null,
+                )
+                val t2 = SystemClock.elapsedRealtime()
+                return PreparationResult(tracks, track, decoded, chunks, t1 - t0, t2 - t1)
+            }
         }
         val t1 = SystemClock.elapsedRealtime()
         val chunks = Pcm16File(raw).use { pcm ->
@@ -93,7 +125,70 @@ class AudioPreparation(
         return PreparationResult(tracks, track, decoded, chunks, t1 - t0, t2 - t1)
     }
 
+    /** Kết quả bước chọn luồng + giải mã; [buf] khác null khi Rust đã giải mã (nơi gọi đóng). */
+    private data class Decoded(
+        val tracks: List<AudioTrackInfo>,
+        val track: AudioTrackInfo,
+        val result: DecodeResult,
+        val buf: NativeDsp.Buffer?,
+    )
+
+    /**
+     * Giải mã [track] của [input] bằng Rust (bộ giải mã symphonia của bản PC) ra bộ đệm native 16 kHz. `null` = Rust không
+     * hỗ trợ định dạng / luồng này hoặc lỗi (đã ghi nhật ký), nơi gọi dùng MediaCodec. Dừng thì ném đúng exception của
+     * [PreparationListener.checkCancelled].
+     */
+    private fun decodeWithRust(
+        native: NativeDsp,
+        input: MediaInput,
+        track: AudioTrackInfo,
+        listener: PreparationListener,
+    ): NativeDsp.Buffer? {
+        // Rust chỉ biết "dừng hay không"; exception thật (vd CancellationException của coroutine) giữ lại để ném ra.
+        var stopError: Throwable? = null
+        val progress = object : NativeDsp.DecodeProgress {
+            override fun shouldStop(): Boolean = try {
+                listener.checkCancelled()
+                false
+            } catch (e: Throwable) {
+                stopError = e
+                true
+            }
+
+            override fun onProgress(fraction: Double) = listener.onProgress(fraction)
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        val buf = try {
+            when (input) {
+                is MediaInput.Path ->
+                    native.decode(input.file.path, -1, input.extensionHint(context), track.index, SAMPLE_RATE, progress)
+                is MediaInput.Content -> input.openFileDescriptor(context)!!.use { pfd ->
+                    native.decode(null, pfd.fd, input.extensionHint(context), track.index, SAMPLE_RATE, progress)
+                }
+            }
+        } catch (e: Throwable) {
+            stopError?.let { throw it }
+            if (e is CancellationException || e !is Exception) throw e
+            // Lỗi của bản thử (thiếu bộ nhớ native, panic, không mở được fd…): không làm hỏng việc, quay về MediaCodec.
+            listener.log("Rust lỗi khi giải mã ${input.name}: ${e.message ?: e.javaClass.simpleName}; dùng MediaCodec.")
+            return null
+        }
+        val ms = SystemClock.elapsedRealtime() - t0
+        if (buf == null) {
+            listener.log("Rust không giải mã được ${track.describe()}, dùng MediaCodec.")
+            return null
+        }
+        listener.log(
+            "Giải mã bằng Rust: ${ms} ms, ${buf.size} mẫu (${"%.1f".format(buf.size.toDouble() / SAMPLE_RATE)} s), " +
+                track.describe() + ".",
+        )
+        return buf
+    }
+
     companion object {
+        /** `DecodeResult.codecName` khi Rust giải mã. */
+        const val RUST_CODEC_NAME = "rust-symphonia"
+
         const val RAW_PCM_FILE = "goc.pcm"
         const val CLEAN_AUDIO_FILE = "sach.flac"
         const val EXTRACTED_AUDIO_FILE = "am_thanh.flac"

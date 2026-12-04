@@ -3,11 +3,42 @@ package io.github.cozycode890.guzz.core.rust
 import io.github.cozycode890.guzz.core.audio.ClampRegion
 import io.github.cozycode890.guzz.core.audio.NativeDsp
 import io.github.cozycode890.guzz.core.audio.SampleRange
+import io.github.cozycode890.guzz.core.common.audio.TimeMap
+import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
 /** [NativeDsp] chạy các hàm `*_core` của `guzz_native` qua JNI ([GuzzNative]). */
 object RustDsp : NativeDsp {
     override fun open(capacity: Long): NativeDsp.Buffer = RustBuffer(GuzzNative.alloc(capacity))
+
+    override fun decode(
+        path: String?,
+        fd: Int,
+        extHint: String?,
+        audioTrack: Int,
+        sampleRate: Int,
+        progress: NativeDsp.DecodeProgress,
+    ): NativeDsp.Buffer? {
+        val callback = object : DecodeCallback {
+            override fun shouldStop(): Boolean = progress.shouldStop()
+            override fun onProgress(fraction: Double) = progress.onProgress(fraction)
+        }
+        val handle = if (path != null) {
+            GuzzNative.decodePath(path, audioTrack, sampleRate, callback)
+        } else {
+            GuzzNative.decodeFd(fd, extHint, audioTrack, sampleRate, callback)
+        }
+        return if (handle == 0L) null else RustBuffer(handle)
+    }
+
+    override fun timeMap(kept: List<SampleRange>, sampleRate: Int, origDuration: Double): TimeMap {
+        val flat = LongArray(kept.size * 2)
+        kept.forEachIndexed { i, r ->
+            flat[2 * i] = r.start
+            flat[2 * i + 1] = r.end
+        }
+        return NativeDsp.parseTimeMap(GuzzNative.timeMapJson(flat, sampleRate, origDuration))
+    }
 
     private class RustBuffer(handle: Long) : NativeDsp.Buffer {
         // AtomicLong: close có thể bị gọi lại (use + finally của nơi gọi); getAndSet(0) bảo đảm free đúng một lần, và
@@ -55,6 +86,11 @@ object RustDsp : NativeDsp {
             searchSeconds: Double,
             minLastChunkSeconds: Double,
         ): List<Long> = GuzzNative.findSplitPoints(h, sampleRate, chunkMinutes, searchSeconds, minLastChunkSeconds).toList()
+
+        override fun writePcm16(out: File) = GuzzNative.writePcm16(h, out.path)
+
+        override fun writeFlac(range: SampleRange, sampleRate: Int, out: File) =
+            GuzzNative.writeFlac(h, range.start, range.end, sampleRate, out.path)
 
         override fun close() {
             val old = handle.getAndSet(0L)

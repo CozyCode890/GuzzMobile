@@ -13,7 +13,8 @@ jni = "0.21"
 rayon = "1.10"
 num-complex = "0.4"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# float_roundtrip: đọc số thực đúng từng bit (golden TimeMap, lượt nói đi qua JSON giữa Kotlin và Rust).
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 # Ghi đoạn FLAC và sach.flac trên Android (thay bộ mã hoá FLAC của MediaCodec), nhánh thử rust-core.
 flacenc = "0.5"
 # dup() bộ mô tả tệp nhận từ Kotlin (content:// mở bằng ContentResolver) trước khi Rust giữ nó.

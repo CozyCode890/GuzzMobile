@@ -53,6 +53,31 @@ object GuzzNative {
     ): LongArray
 
     /**
+     * Giải mã tệp ở [path] bằng bộ giải mã Rust của bản PC (symphonia), luồng âm thanh thứ [track] (thứ tự trong các luồng
+     * âm thanh), ra mono float [sampleRate] Hz. Trả handle bộ đệm mới (đóng bằng [free]); 0 = định dạng không hỗ trợ.
+     * Dừng ([DecodeCallback.shouldStop]) thành `CancellationException("STOPPED")`.
+     */
+    @JvmStatic external fun decodePath(path: String, track: Int, sampleRate: Int, callback: DecodeCallback): Long
+
+    /**
+     * Như [decodePath] nhưng đọc từ bộ mô tả tệp [fd] (content:// mở bằng ContentResolver). Rust `dup` fd nên nơi gọi vẫn
+     * tự đóng `ParcelFileDescriptor` của mình. [extHint]: đuôi gợi ý (vd "m4a"), có thể null.
+     */
+    @JvmStatic external fun decodeFd(fd: Int, extHint: String?, track: Int, sampleRate: Int, callback: DecodeCallback): Long
+
+    /** Ghi cả bộ đệm ra [path] dạng PCM 16-bit LE (công thức `Pcm16.fromFloatDesktop`), qua `.part` rồi đổi tên. */
+    @JvmStatic external fun writePcm16(handle: Long, path: String)
+
+    /** Ghi mẫu [start, end) ra FLAC mono 16-bit (crate `flacenc`), qua `.part` rồi đổi tên. */
+    @JvmStatic external fun writeFlac(handle: Long, start: Long, end: Long, sampleRate: Int, path: String)
+
+    /**
+     * Bảng đổi thời gian từ các khoảng giữ lại [kept] = [a0, b0, a1, b1, …] (mẫu); JSON `segments` (đủ độ chính xác),
+     * `orig_duration`, `clean_duration`, `json` (= `TimeMap.toJson()`).
+     */
+    @JvmStatic external fun timeMapJson(kept: LongArray, sampleRate: Int, origDuration: Double): String
+
+    /**
      * Tách giọng cả tệp PCM 16-bit LE mono 16 kHz; trả JSON cùng khoá `diarization_worker.py` của desktop.
      * [numSpeakers] / [minSpeakers] / [maxSpeakers] = 0: tự đoán.
      */
@@ -71,6 +96,15 @@ object GuzzNative {
 
     /** Kiểm ONNX Runtime và hai model; trả JSON. */
     @JvmStatic external fun checkEnv(runtimeDir: String, segModel: String, embModel: String): String
+}
+
+/** Rust gọi trên chính luồng đã gọi [GuzzNative.decodePath] / [GuzzNative.decodeFd], ở vài mốc thô và mỗi 200 ms. */
+interface DecodeCallback {
+    /** `true` thì Rust bỏ dở và ném `CancellationException("STOPPED")`. */
+    fun shouldStop(): Boolean
+
+    /** [fraction] trong [0, 1]. */
+    fun onProgress(fraction: Double)
 }
 
 /** Rust gọi tuần tự trên chính luồng đã gọi [GuzzNative.diarizePcm16]. */
