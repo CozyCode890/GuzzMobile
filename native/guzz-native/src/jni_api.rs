@@ -30,7 +30,7 @@ use crate::dsp::bandpass_filter::bandpass_filter_core;
 use crate::dsp::boost_and_normalize::boost_and_normalize_core;
 use crate::dsp::find_split_points::find_split_points_core;
 use crate::dsp::level_loudness::level_loudness_core;
-use crate::dsp::reduce_noise::reduce_noise_core;
+use crate::dsp::reduce_noise::reduce_noise_inplace_core;
 use crate::dsp::suppress_transients::suppress_transients_core;
 use crate::dsp::trim_silence::trim_silence_core;
 
@@ -287,9 +287,8 @@ pub extern "system" fn Java_io_github_cozycode890_guzz_core_rust_GuzzNative_redu
 ) {
     run(&mut env, (), |_| {
         let v = buffer(handle)?;
-        let out = reduce_noise_core(&v[..], sr_of(sample_rate)?, noise_sample_sec, prop_decrease)?;
-        // Thay Vec ngay để bản cũ được giải phóng, không giữ hai bản cả bài lâu hơn cần.
-        *v = out;
+        // Ghi đè thẳng vào bộ đệm: không cấp bản ra thứ hai cả bài (kết quả như reduce_noise_core từng bit).
+        reduce_noise_inplace_core(&mut v[..], sr_of(sample_rate)?, noise_sample_sec, prop_decrease)?;
         Ok(())
     })
 }
