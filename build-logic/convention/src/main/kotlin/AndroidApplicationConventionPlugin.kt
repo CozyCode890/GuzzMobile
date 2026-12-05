@@ -30,7 +30,7 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
                 buildTypes {
                     // Debug và release cài song song, dữ liệu riêng (D10).
                     getByName("debug") {
-                        applicationIdSuffix = ".rust"  // Nhánh thử rust-core: cài song song với bản debug gốc.
+                        applicationIdSuffix = ".debug"
                         // x86_64 để chạy được trên emulator.
                         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
                     }

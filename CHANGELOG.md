@@ -2,6 +2,16 @@
 
 Các bản phát hành của Guzz Mobile. Số phiên bản theo [SemVer](https://semver.org/lang/vi/); bản mới nhất ở trên.
 
+## 1.2.0
+
+### Xử lý âm thanh và tách giọng bằng Rust
+
+- Làm sạch, cắt đoạn, tách giọng và đặt tên người nói chạy bằng lõi Rust `guzz_native`, dùng chung với bản Guzz trên
+  máy tính (segmentation-3.0 + CAM++). Kết quả làm sạch giống bản máy tính; tách giọng theo cách làm tròn của pyannote.
+- Nhanh hơn rõ: bài 68 phút trên máy ảo 4 nhân xong làm sạch + tách giọng trong khoảng 5 phút (bản Kotlin khoảng 14 phút).
+- Tốn RAM vừa phải: bước làm sạch sửa âm thanh tại chỗ, session ONNX thả ngay khi xong; bài 68 phút đỉnh khoảng 1 GB.
+- Sửa: đoạn im lặng tuyệt đối dài (tắt mic) không còn làm hỏng cả đoạn âm thanh khi khử ồn.
+
 ## 1.1.0
 
 ### Xử lý âm thanh trên server riêng (tuỳ chọn)
